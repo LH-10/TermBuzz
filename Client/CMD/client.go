@@ -66,6 +66,15 @@ func GetAudio(codecSelector *mediadevices.CodecSelector) ([]mediadevices.Track, 
 	return audioTrack, nil
 }
 
+func RegisterPeerConnEvents(peerConn *webrtc.PeerConnection) {
+	peerConn.OnICEConnectionStateChange(func(is webrtc.ICEConnectionState) { fmt.Print("IceConnection State:", is.String()) })
+	peerConn.OnICEGatheringStateChange(func(is webrtc.ICEGatheringState) {
+		fmt.Print("Ice Gethering state:", is, "\n\n")
+	})
+
+	peerConn.OnTrack(handle_tracks)
+}
+
 // creates peerconn with codecs and registers events  such as onTrack
 func CreatePeerConn(release chan struct{}) (*webrtc.PeerConnection, error) {
 	m := &webrtc.MediaEngine{}
@@ -124,12 +133,7 @@ func CreatePeerConn(release chan struct{}) (*webrtc.PeerConnection, error) {
 		}
 		fmt.Print("webrtc Connection", pcs, "\n")
 	})
-	peerConn.OnICEConnectionStateChange(func(is webrtc.ICEConnectionState) { fmt.Print("IceConnection State:", is.String()) })
-	peerConn.OnICEGatheringStateChange(func(is webrtc.ICEGatheringState) {
-		fmt.Print("Ice Gethering state:", is, "\n\n")
-	})
-
-	peerConn.OnTrack(handle_tracks)
+	RegisterPeerConnEvents(peerConn)
 	return peerConn, nil
 }
 
