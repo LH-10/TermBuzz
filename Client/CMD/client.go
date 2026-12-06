@@ -45,29 +45,25 @@ type connector struct {
 func (c *connector) GetWebSocketConn() *websocket.Conn {
 	return c.signaling.conn
 }
+
+func (c *connector) RegisterWebrtcEvents() {
+	c.peerConn.OnICEConnectionStateChange(func(is webrtc.ICEConnectionState) { fmt.Print("IceConnection State:", is.String()) })
+	c.peerConn.OnICEGatheringStateChange(func(is webrtc.ICEGatheringState) {
+		fmt.Print("Ice Gethering state:", is, "\n\n")
+	})
+
+	c.peerConn.OnTrack(handle_tracks)
+
+}
+
 func (c *connector) ReleasePeerConnection() {
 	<-c.setNil
 	c.peerConn = nil
 	fmt.Print("PeerConnection released")
 }
 
-func GetAudio(codecSelector *mediadevices.CodecSelector) ([]mediadevices.Track, error) {
-	stream, err := mediadevices.GetUserMedia(mediadevices.MediaStreamConstraints{
-		Audio: func(mtc *mediadevices.MediaTrackConstraints) {
-			// mtc.AudioConstraints=prop.AudioConstraints{}
-		},
-		Codec: codecSelector,
-	})
-	if err != nil {
-		return nil, err
-	}
+func (c *connector) initializePeerConn() error {
 
-	audioTrack := stream.GetAudioTracks()
-	return audioTrack, nil
-}
-
-// creates peerconn with codecs and registers events  such as onTrack
-func CreatePeerConn(release chan struct{}) (*webrtc.PeerConnection, error) {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterDefaultCodecs(); err != nil {
 		panic(err)
@@ -91,11 +87,11 @@ func CreatePeerConn(release chan struct{}) (*webrtc.PeerConnection, error) {
 	peerConn, err := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(i)).NewPeerConnection(config)
 	if err != nil {
 		log.Println(err)
-		return nil, err
+		return err
 	}
 	audioTrack, err := GetAudio(codecSelector)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, track := range audioTrack {
 
@@ -103,7 +99,7 @@ func CreatePeerConn(release chan struct{}) (*webrtc.PeerConnection, error) {
 	}
 	peerConn.OnConnectionStateChange(func(pcs webrtc.PeerConnectionState) {
 		if peerConn.ConnectionState() == webrtc.PeerConnectionStateClosed {
-			release <- struct{}{}
+			c.setNil <- struct{}{}
 			fmt.Println("Sents Message to release")
 		}
 		if peerConn.ConnectionState() == webrtc.PeerConnectionStateDisconnected {
@@ -124,13 +120,24 @@ func CreatePeerConn(release chan struct{}) (*webrtc.PeerConnection, error) {
 		}
 		fmt.Print("webrtc Connection", pcs, "\n")
 	})
-	peerConn.OnICEConnectionStateChange(func(is webrtc.ICEConnectionState) { fmt.Print("IceConnection State:", is.String()) })
-	peerConn.OnICEGatheringStateChange(func(is webrtc.ICEGatheringState) {
-		fmt.Print("Ice Gethering state:", is, "\n\n")
-	})
+	c.peerConn = peerConn
+	c.RegisterWebrtcEvents()
+	return nil
+}
 
-	peerConn.OnTrack(handle_tracks)
-	return peerConn, nil
+func GetAudio(codecSelector *mediadevices.CodecSelector) ([]mediadevices.Track, error) {
+	stream, err := mediadevices.GetUserMedia(mediadevices.MediaStreamConstraints{
+		Audio: func(mtc *mediadevices.MediaTrackConstraints) {
+			// mtc.AudioConstraints=prop.AudioConstraints{}
+		},
+		Codec: codecSelector,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	audioTrack := stream.GetAudioTracks()
+	return audioTrack, nil
 }
 
 func handleMessage(myConn *connector, messageToServer *models.ClientMessageFormatFut, inps *bufio.Scanner) {
@@ -153,7 +160,7 @@ func handleMessage(myConn *connector, messageToServer *models.ClientMessageForma
 		inps.Scan()
 		recvr := inps.Text()
 		fmt.Println("making call")
-		MakeCall(myConn, recvr)
+		myConn.InitiateCallRequest(recvr)
 		fmt.Println("made call")
 	default:
 		fmt.Println("Invlaid choice")
@@ -163,27 +170,27 @@ func handleMessage(myConn *connector, messageToServer *models.ClientMessageForma
 }
 
 // initiate sdp exchange
-func MakeCall(myConn *connector, reciever string) error {
-	if myConn.peerConn == nil {
+func (c *connector) InitiateCallRequest(reciever string) error {
+	if c.peerConn == nil {
 		var err error
 		fmt.Println("here  make call ")
 
-		myConn.setNil = make(chan struct{})
-		myConn.peerConn, err = CreatePeerConn(myConn.setNil)
+		c.setNil = make(chan struct{})
+		err = c.initializePeerConn()
 		if err != nil {
 			fmt.Println("error")
 			return err
 		}
-		go myConn.ReleasePeerConnection()
+		go c.ReleasePeerConnection()
 	}
-	myConn.peerConn.OnICECandidate(func(i *webrtc.ICECandidate) {
+	c.peerConn.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {
-			fmt.Println("caller has nil candidate")
+			fmt.Println(" nil candidate")
 			return
 		}
 		fmt.Println("on ice candidte fired")
 		candidate := i.ToJSON()
-		myConn.signaling.send(models.ClientMessageFormatFut{
+		c.signaling.send(models.ClientMessageFormatFut{
 			RecieverName: reciever,
 			MessageType:  constants.Candidate, //candidtae type new
 			Payload: struct {
@@ -196,17 +203,17 @@ func MakeCall(myConn *connector, reciever string) error {
 			},
 		})
 	})
-	sdp, err := myConn.peerConn.CreateOffer(&webrtc.OfferOptions{})
+	sdp, err := c.peerConn.CreateOffer(&webrtc.OfferOptions{})
 	if err != nil {
 		fmt.Println(err)
 		return err
 	}
 
-	err = myConn.peerConn.SetLocalDescription(sdp)
+	err = c.peerConn.SetLocalDescription(sdp)
 	if err != nil {
 		return err
 	}
-	myConn.signaling.send(models.ClientMessageFormatFut{
+	c.signaling.send(models.ClientMessageFormatFut{
 
 		RecieverName: reciever,
 		MessageType:  constants.SDPExchange,
@@ -224,28 +231,30 @@ func MakeCall(myConn *connector, reciever string) error {
 }
 
 // read remote sdp and generate answer
-func IncomingCall(reciever string, myConn *connector, remoteSDP *webrtc.SessionDescription) (webrtc.SessionDescription, error) {
+func (c *connector) HandleIncomingCall(remoteSDP *webrtc.SessionDescription, receiver string) (webrtc.SessionDescription, error) {
 	var err error
-	if myConn.peerConn == nil {
+	if c.peerConn == nil {
 		fmt.Println("here incoming")
-		myConn.setNil = make(chan struct{})
-		myConn.peerConn, err = CreatePeerConn(myConn.setNil)
+		c.setNil = make(chan struct{})
+		err = c.initializePeerConn()
+
 		if err != nil {
 			fmt.Println("error")
 			fmt.Println("error while creating peerconn obj")
 			return webrtc.SessionDescription{}, err
 		}
-		go myConn.ReleasePeerConnection()
+
+		go c.ReleasePeerConnection()
 	}
-	myConn.peerConn.OnICECandidate(func(i *webrtc.ICECandidate) {
+	c.peerConn.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {
 			fmt.Println("nil  candidate object")
 			return
 		}
 		fmt.Println("on ice candidte fired")
 		candidate := i.ToJSON()
-		myConn.signaling.send(models.ClientMessageFormatFut{
-			RecieverName: reciever,
+		c.signaling.send(models.ClientMessageFormatFut{
+			RecieverName: receiver,
 			MessageType:  constants.Candidate, //candidtae type new
 			Payload: struct {
 				Message string "json:\"message\""
@@ -258,24 +267,27 @@ func IncomingCall(reciever string, myConn *connector, remoteSDP *webrtc.SessionD
 		})
 	})
 	fmt.Println("sdp from remote peer :", *remoteSDP, "\n\n ")
-	myConn.peerConn.SetRemoteDescription(*remoteSDP)
-	ansSDP, err := myConn.peerConn.CreateAnswer(nil)
+
+	c.peerConn.SetRemoteDescription(*remoteSDP)
+	ansSDP, err := c.peerConn.CreateAnswer(nil)
 	if err != nil {
 		fmt.Println(err)
 		return webrtc.SessionDescription{}, err
 	}
+
 	fmt.Println("created ansSPD:", ansSDP)
-	err = myConn.peerConn.SetLocalDescription(ansSDP)
+	err = c.peerConn.SetLocalDescription(ansSDP)
 	if err != nil {
 		return webrtc.SessionDescription{}, err
 	}
 	fmt.Println("here")
 	return ansSDP, nil
+
 }
 
-func ReadAnswer(peerConn *webrtc.PeerConnection, remoteSDP webrtc.SessionDescription) error {
-	err := peerConn.SetRemoteDescription(remoteSDP)
-	return err
+func (c *connector) SetSDPAnswer(remoteSDP webrtc.SessionDescription) error {
+	return c.peerConn.SetRemoteDescription(remoteSDP)
+
 }
 
 type messaging struct {
@@ -381,8 +393,9 @@ func main() {
 
 	messageToServer.MessageType = constants.Blank
 	inps := bufio.NewScanner(os.Stdin)
-	// menu := v.Message
+
 	var message_receiver models.ClientMessageFormatFut
+
 	go func() {
 		for {
 			err = wsjson.Read(myConn.signaling.ctx, myConn.GetWebSocketConn(), &message_receiver)
@@ -398,7 +411,7 @@ func main() {
 			switch message_receiver.MessageType {
 			case constants.SDPExchange: //someone sent sdp to connect
 				fmt.Println("SDP Exchange initiated")
-				ans, err := IncomingCall(message_receiver.SenderName, &myConn, message_receiver.Payload.SessionDescription)
+				ans, err := myConn.HandleIncomingCall(message_receiver.Payload.SessionDescription, message_receiver.SenderName)
 				if err != nil {
 					fmt.Println(err)
 					continue
@@ -412,7 +425,7 @@ func main() {
 				fmt.Println("SDP answer sent")
 			case constants.SDPAnswer: // got sdp answer as response from peer
 				fmt.Println("Got an answer")
-				err := ReadAnswer(myConn.peerConn, *message_receiver.Payload.SessionDescription)
+				err := myConn.SetSDPAnswer(*message_receiver.Payload.SessionDescription)
 				if err != nil {
 					fmt.Println(err)
 					continue
@@ -436,6 +449,7 @@ func main() {
 			}
 		}
 	}()
+
 	inps.Split(bufio.ScanWords)
 	fmt.Printf("TermBuzz> ")
 	for inps.Scan() {
@@ -454,7 +468,6 @@ func main() {
 			messageToServer.MessageType = constants.Blank
 		}
 
-		// log.Println(v)
 		if err != nil {
 			log.Println(err)
 			if myConn.GetWebSocketConn().Ping(myConn.signaling.ctx) != nil {

@@ -6,10 +6,10 @@ require (
 	github.com/LH-10/TermBuzz/shared v0.0.0-20261017172721-53e6a5f048ad
 	github.com/coder/websocket v1.8.14
 	github.com/ebitengine/oto/v3 v3.4.0
-	github.com/pion/interceptor v0.1.45
+	github.com/pion/interceptor v0.1.51
 	github.com/pion/mediadevices v0.10.0
 	github.com/pion/opus v0.1.0
-	github.com/pion/rtp v1.10.3
+	github.com/pion/rtp v1.10.6
 	github.com/pion/webrtc/v4 v4.2.16
 )
 
@@ -23,7 +23,7 @@ require (
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/mdns/v2 v2.1.0 // indirect
 	github.com/pion/randutil v0.1.0 // indirect
-	github.com/pion/rtcp v1.2.17 // indirect
+	github.com/pion/rtcp v1.2.20 // indirect
 	github.com/pion/sctp v1.10.3 // indirect
 	github.com/pion/sdp/v3 v3.0.19 // indirect
 	github.com/pion/srtp/v3 v3.0.12 // indirect
