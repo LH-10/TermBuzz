@@ -11,12 +11,13 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/jitterbuffer"
 	opuslib "github.com/pion/opus"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
 
-var oto_ctx *oto.Context = nil
+var globalAudioCtx *oto.Context = nil
 
 type AudioController struct {
 	ctx    *oto.Context
@@ -36,19 +37,20 @@ func (ac *AudioController) IsPlayerNil() bool {
 }
 
 func (ac *AudioController) Initialize() error {
-	if oto_ctx != nil {
-		ac.ctx = oto_ctx
+	if globalAudioCtx != nil {
+		ac.ctx = globalAudioCtx
 		ac.ctx.Resume()
 		return ac.ctx.Err()
 	}
+
 	options := oto.NewContextOptions{SampleRate: 48000, Format: oto.FormatSignedInt16LE, ChannelCount: 2}
 	var err error
-	oto_ctx, ac.ready, err = oto.NewContext(&options)
+	globalAudioCtx, ac.ready, err = oto.NewContext(&options)
 	if err != nil {
 		fmt.Println("Error", err)
 		return err
 	}
-	ac.ctx = oto_ctx
+	ac.ctx = globalAudioCtx
 	<-ac.ready
 	if err := ac.ctx.Err(); err != nil {
 		return err
@@ -77,8 +79,7 @@ func streamReader(t *webrtc.TrackRemote, rtpreader interceptor.RTPReader) {
 	rdr := &opusCodecReader{opusDecoder: opusdecoder}
 	go rdr.Init()
 	err = audio_c.Initialize()
-	// otoCtxOpts := &oto.NewContextOptions{SampleRate: 48000, Format: oto.FormatSignedInt16LE, ChannelCount: 2}
-	// otoCtx, ready, err := oto.NewContext(otoCtxOpts)
+
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -86,29 +87,32 @@ func streamReader(t *webrtc.TrackRemote, rtpreader interceptor.RTPReader) {
 	audio_c.AssignReader(rdr)
 	rtp_read_stop := make(chan error)
 	go func() {
-		time.Sleep(time.Millisecond * 45)
 		bpacket := [1024]byte{}
 		packet := rtp.Packet{}
+
 		for {
 
 			n, _, err := rtpreader.Read(bpacket[:1024], nil)
+
 			if err != nil {
 				fmt.Println(err)
 				if errors.Is(err, jitterbuffer.ErrPopWhileBuffering) {
 					time.Sleep(4 * time.Millisecond)
 					continue
 				}
+				if errors.Is(err, jitterbuffer.ErrNotFound) {
+					time.Sleep(2 * time.Millisecond)
+					continue
+				}
+
 				rtp_read_stop <- err
 				return
 			}
 			// packet, _, err := t.ReadRTP()
-			err = packet.Unmarshal(bpacket[:n])
-			if err != nil {
+			if err := packet.Unmarshal(bpacket[:n]); err != nil {
 				log.Println(err)
-				rtp_read_stop <- err
-				return
+				continue
 			}
-
 			_, err = rdr.Write(packet.Payload)
 			if err != nil {
 				log.Println(err)
@@ -151,9 +155,19 @@ func streamReader(t *webrtc.TrackRemote, rtpreader interceptor.RTPReader) {
 	}
 }
 
-func handle_tracks(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+func handle_tracks(t *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
 	fmt.Println("codec:", t.Codec())
-	factory, err := jitterbuffer.NewInterceptor()
+
+	reciverOption := jitterbuffer.WithBufferOptions(
+		jitterbuffer.WithMinimumPacketCount(25),
+		jitterbuffer.WithDynamicLength(jitterbuffer.DynamicLengthConfig{
+			MinPackets: 20, MaxPackets: 100,
+			StepPackets: 4, UnderflowsPerMinute: 3},
+		),
+		jitterbuffer.WithTargetDuration(time.Millisecond*20),
+	)
+
+	factory, err := jitterbuffer.NewInterceptor(reciverOption)
 	if err != nil {
 		log.Println(err)
 		return
@@ -163,19 +177,26 @@ func handle_tracks(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		log.Println(err)
 		return
 	}
-	chain := interceptor.NewChain([]interceptor.Interceptor{gen})
 
-	rtpreader := chain.BindRemoteStream(nil, interceptor.RTPReaderFunc(
+	chain := interceptor.NewChain([]interceptor.Interceptor{gen})
+	rtpreader := chain.BindRemoteStream(&interceptor.StreamInfo{SSRC: uint32(t.SSRC()), ClockRate: 48000}, interceptor.RTPReaderFunc(
 		func(b []byte, _ interceptor.Attributes) (int, interceptor.Attributes, error) {
 			t.SetReadDeadline(time.Now().Add(10 * time.Second))
-			return t.Read(b)
+
+			n, a, err := t.Read(b)
+			if err != nil {
+				go fmt.Println(err)
+				return 0, nil, err
+			}
+			return n, a, nil
 		},
 	))
+	rtcpWriter := chain.BindRTCPWriter(interceptor.RTCPWriterFunc(func(pkts []rtcp.Packet, attributes interceptor.Attributes) (int, error) {
+		return r.Transport().WriteRTCP(pkts)
+	}))
+	_ = rtcpWriter
 	fmt.Print("recieving tracks")
 	fmt.Print("Paylaod tpe", t.PayloadType())
+	streamReader(t, rtpreader)
 
-	go func() {
-		streamReader(t, rtpreader)
-
-	}()
 }
